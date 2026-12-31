@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air String</title>
+<style>
+  html,body{margin:0;height:100%;background:#17131d;color:#f4efff;font-family:system-ui,sans-serif;overflow:hidden}
+  canvas{width:100%;height:100%;object-fit:contain}
+  #panel{position:fixed;inset:auto 0 24px;text-align:center;padding:0 16px}
+  button{font:600 16px system-ui;padding:12px 24px;border:0;border-radius:99px;background:#ff8de1;color:#2a0b22;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <p id="msg">Angkat dua tangan. Cubit pakai dua tangan, tarik, lepas, lalu senggol senarnya pakai jari.</p>
+  <button id="start">Nyalakan kamera</button>
+</div>
+
+<script type="module">
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const canvas = document.getElementById('c');
+const g = canvas.getContext('2d');
+const video = document.createElement('video');
+video.muted = true;
+video.playsInline = true;
+const msg = document.getElementById('msg');
+const btn = document.getElementById('start');
+
+// chord dari senar terpanjang (rendah) ke terpendek (tinggi), nomor nada MIDI
+const CHORDS = [['C',48,55,60,64,67],['Dm',50,57,62,65,69],['Em',52,59,64,67,71],
+                ['F',53,60,65,69,72],['G',55,62,67,71,74],['Am',57,64,69,72,76]];
+let audio, string = null, pluckedAt = -1e4, held = [false, false];
+let out, releasedAt = 0, sides = {};
+
+function pluck(midi, delay) {
+  const sr = audio.sampleRate, period = Math.round(sr / (440 * 2 ** ((midi - 69) / 12)));
+  const buf = audio.createBuffer(1, sr * 2.5, sr), d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++)
+    d[i] = i < period ? Math.random()*2 - 1 : (d[i-period] + d[i-period+1]) * 0.498;
+  const src = audio.createBufferSource(), vol = audio.createGain();
+  src.buffer = buf; vol.gain.value = 0.55;
+  if (!out) { out = audio.createDynamicsCompressor(); out.connect(audio.destination); }
+  src.connect(vol).connect(out);
+  src.start(audio.currentTime + delay);
+}
+
+// senar lurus saat ditahan, bergetar halus cuma setelah dipetik
+function drawString() {
+  const { a, b, chord } = string, t = (performance.now() - pluckedAt) / 1000;
+  const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  const nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
+  const swing = 30 * Math.exp(-4 * t) * Math.sin(t * 60);
+  g.beginPath();
+  for (let i = 0; i <= 40; i++) {
+    const u = i / 40, y = swing * Math.sin(Math.PI * u);
+    g.lineTo(a.x + (b.x - a.x)*u + nx*y, a.y + (b.y - a.y)*u + ny*y);
+  }
+  const k = canvas.width / 720;
+  const rainbow = g.createLinearGradient(a.x, a.y, b.x, b.y);
+  ['#ff3b6b','#ff9f1c','#ffe600','#2ee66b','#22c7ff','#8b5cff','#ff4fd8']
+    .forEach((c, i) => rainbow.addColorStop(i / 6, c));
+  g.lineCap = 'round';
+  g.shadowColor = '#fff'; g.shadowBlur = 14 * k;
+  g.strokeStyle = rainbow; g.lineWidth = 9 * k; g.stroke();
+  g.shadowBlur = 0;
+  for (const p of [a, b]) {
+    g.beginPath(); g.arc(p.x, p.y, 9 * k, 0, 7); g.fillStyle = '#fff'; g.fill();
+  }
+  // nama chord di atas tengah senar
+  g.font = `800 ${72 * k}px system-ui`; g.textAlign = 'center';
+  g.lineWidth = 8 * k; g.strokeStyle = '#000';
+  const x = (a.x + b.x) / 2, ty = Math.max(80 * k, (a.y + b.y) / 2 - 45 * k);
+  g.strokeText(CHORDS[chord][0], x, ty);
+  g.fillStyle = '#fff'; g.fillText(CHORDS[chord][0], x, ty);
+}
+
+function render(hands) {
+  const w = canvas.width, h = canvas.height;
+  g.save(); g.translate(w, 0); g.scale(-1, 1); g.drawImage(video, 0, 0, w, h); g.restore();
+
+  const px = p => ({ x: (1 - p.x) * w, y: p.y * h });
+  const dist = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+  const H = hands.map(x => x.map(px)).sort((a, b) => a[0].x - b[0].x);
+  const both = H.length === 2;
+  // cubitan: cuma jempol + telunjuk, ambang lepas lebih longgar biar stabil
+  held = [0, 1].map(k => both &&
+    dist(H[k][4], H[k][8]) < dist(H[k][0], H[k][9]) * (held[k] ? 0.45 : 0.28));
+
+  if (held[0] && held[1]) {
+    const [a, b] = H.map(m => ({ x: (m[4].x + m[8].x)/2, y: (m[4].y + m[8].y)/2 }));
+    const chord = Math.max(0, Math.min(5, Math.floor((0.75 - dist(a, b) / w) / 0.1)));
+    string = { a, b, chord, live: true };
+    pluckedAt = -1e4;
+  } else if (string?.live) {
+    // dilepas: senar tetap diam di tempat, belum bunyi
+    string.live = false;
+    releasedAt = performance.now();
+    sides = {};
+  }
+  if (string && !string.live) checkTouch(H);
+  if (string) drawString();
+}
+
+// bunyi kalau ujung jari melintasi senar
+function checkTouch(H) {
+  const { a, b, chord } = string, now = performance.now();
+  const dx = b.x - a.x, dy = b.y - a.y, len2 = dx*dx + dy*dy || 1;
+  let hit = false;
+  H.forEach((m, h) => [4, 8, 12, 16, 20].forEach(i => {
+    const p = m[i], u = ((p.x - a.x)*dx + (p.y - a.y)*dy) / len2;
+    const side = Math.sign(dx*(p.y - a.y) - dy*(p.x - a.x));
+    const key = h + '-' + i;
+    if (u > 0.05 && u < 0.95 && sides[key] && side !== sides[key]) hit = true;
+    sides[key] = side;
+  }));
+  // jeda setelah dilepas supaya jari yang baru menjauh tidak ikut memetik
+  if (hit && now - releasedAt > 500 && now - pluckedAt > 200) {
+    pluckedAt = now;
+    CHORDS[chord].slice(1).forEach((n, k) => pluck(n, k * 0.025));
+  }
+}
+
+btn.onclick = async () => {
+  btn.disabled = true;
+  audio ??= new AudioContext();
+  audio.resume();
+  msg.textContent = 'Memuat kamera dan model…';
+  try {
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1920 }, height: { ideal: 1080 }, facingMode: 'user' } });
+    await video.play();
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    const { FilesetResolver, HandLandmarker } = await import(CDN + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(CDN + '/wasm');
+    const model = await HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate: 'GPU' },
+      runningMode: 'VIDEO',
+      numHands: 2
+    });
+    document.getElementById('panel').hidden = true;
+
+    let last = -1, hands = [];
+    (function loop() {
+      if (video.currentTime !== last) {
+        last = video.currentTime;
+        hands = model.detectForVideo(video, performance.now()).landmarks;
+        render(hands);
+      }
+      requestAnimationFrame(loop);
+    })();
+  } catch (e) {
+    msg.textContent = 'Gagal jalan (' + e.message + '). Izinkan kamera, cek internet, lalu buka file ini di Chrome.';
+    btn.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
